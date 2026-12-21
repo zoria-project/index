@@ -1095,6 +1095,12 @@ public:
     void setHold(bool on) { m_hold = on; m_holdBtn->blockSignals(true); m_holdBtn->setChecked(on); m_holdBtn->blockSignals(false); }
     void placeBeforeForTest(const QString& path, const QString& before) { placeBefore(path, before); }
     void setCopied(const QStringList& paths) { m_clipPaths = paths; m_clipCut = false; }
+    void filterForTest(const QString& text) { m_filterEdit->setText(text); applyFilter(); }
+    void copiedElsewhereForTest(const QString& path) {
+        auto* mime = new QMimeData();
+        mime->setUrls({QUrl::fromLocalFile(path)});
+        QApplication::clipboard()->setMimeData(mime);
+    }
     void showView(const QString& v) { m_viewForced = true; forEachPane([this, v] { setView(viewNamed(v)); }); }
     QJsonArray completionsJson(const QString& text) const { return QJsonArray::fromStringList(pathCompletions(text)); }
     QJsonObject propertiesJson(const QString& path) const { return propertiesOf(path, true); }
@@ -1285,8 +1291,8 @@ private:
     QSet<int> m_recorded, m_undoJobs;   // jobs already looked at for an undo; jobs that are undos themselves
     QString m_sortKey = "name";
     bool m_sortDown = false, m_foldersFirst = true;
-    QStringList m_clipPaths;
-    bool m_clipCut = false;
+    mutable QStringList m_clipPaths;
+    mutable bool m_clipCut = false;
     QMimeDatabase m_mimes;
     QFileIconProvider m_iconProvider;
 
@@ -3217,9 +3223,9 @@ private:
         QStringList words = QProcess::splitCommand(app.exec), args;
         bool placed = false;
         for (const QString& w : words) {
-            if (w == "%f" || w == "%u") { if (!paths.isEmpty()) args.append(w == "%u" ? QUrl::fromLocalFile(paths.first()).toString() : paths.first()); placed = true; }
+            if (w == "%f" || w == "%u") { if (!paths.isEmpty()) args.append(w == "%u" ? QUrl::fromLocalFile(paths.first()).toString(QUrl::FullyEncoded) : paths.first()); placed = true; }
             else if (w == "%F") { args += paths; placed = true; }
-            else if (w == "%U") { for (const QString& p : paths) args.append(QUrl::fromLocalFile(p).toString()); placed = true; }
+            else if (w == "%U") { for (const QString& p : paths) args.append(QUrl::fromLocalFile(p).toString(QUrl::FullyEncoded)); placed = true; }
             else if (w == "%i" || w == "%c" || w == "%k") continue;
             else args.append(QString(w).replace("%%", "%"));
         }
@@ -4468,15 +4474,28 @@ private:
 
     // every row, none, the other ones, or the ones whose names fit a pattern (*.jpg, report*)
     void selectWhere(const std::function<bool(const QString& name, bool selected)>& want) {
-        for (int i = 0; i < m_tree->topLevelItemCount(); ++i) {
-            auto* it = m_tree->topLevelItem(i);
-            if (it->data(0, RoleGroup).toBool() || it->isHidden()) continue;
-            it->setSelected(want(it->text(0), it->isSelected()));
-        }
-        for (int i = 0; i < m_grid->count(); ++i) {
-            auto* it = m_grid->item(i);
-            if (!it->isHidden()) it->setSelected(want(it->text(), it->isSelected()));
-        }
+        selectRows([&](QTreeWidgetItem* it) { return !it->isHidden() && want(it->text(0), it->isSelected()); },
+                   [&](QListWidgetItem* it) { return !it->isHidden() && want(it->text(), it->isSelected()); });
+    }
+    // the selection of both views, made in one go: row by row the window would count all of it anew at each one, and a
+    // folder of a few thousand files stood still for half a minute
+    void selectRows(const std::function<bool(QTreeWidgetItem*)>& inTree, const std::function<bool(QListWidgetItem*)>& inGrid) {
+        auto apply = [](QAbstractItemView* view, int rows, const std::function<bool(int)>& wanted) {
+            const QAbstractItemModel* model = view->model();
+            const int lastColumn = std::max(0, model->columnCount() - 1);
+            QItemSelection all;
+            for (int i = 0; i < rows; ++i) {
+                if (!wanted(i)) continue;
+                int from = i;
+                while (i + 1 < rows && wanted(i + 1)) ++i;
+                all.append(QItemSelectionRange(model->index(from, 0), model->index(i, lastColumn)));
+            }
+            const QSignalBlocker quiet(view);
+            view->selectionModel()->select(all, QItemSelectionModel::ClearAndSelect);
+            view->viewport()->update();
+        };
+        apply(m_tree, m_tree->topLevelItemCount(), [&](int i) { auto* it = m_tree->topLevelItem(i); return !it->data(0, RoleGroup).toBool() && inTree(it); });
+        apply(m_grid, m_grid->count(), [&](int i) { return inGrid(m_grid->item(i)); });
         updateStatus();
     }
     void selectByPattern() {
@@ -4545,7 +4564,9 @@ private:
         QString name = askText("New Folder", "Folder name:", "New Folder", &ok).trimmed();
         if (!ok || name.isEmpty() || name.contains('/')) return;
         QString dst = uniqueSibling(m_currentPath, name);
-        if (QDir().mkpath(dst)) { refresh(dst); canUndo("New folder " + QFileInfo(dst).fileName(), [this, dst] { trashForUndo({dst}); }); }
+        if (name == "." || name == ".." || !QDir().mkdir(dst)) { tell("New Folder", "The folder could not be made here."); return; }
+        refresh(dst);
+        canUndo("New folder " + QFileInfo(dst).fileName(), [this, dst] { trashForUndo({dst}); });
     }
 
     static QString templatesDir() {
@@ -4575,6 +4596,7 @@ private:
         bool ok = false;
         QString name = askText("New File", "File name:", "New File.txt", &ok, true).trimmed();
         if (!ok || name.isEmpty() || name.contains('/')) return;
+        if (name == "." || name == "..") { tell("New File", "The file could not be made here."); return; }
         QString dst = uniqueSibling(m_currentPath, name);
         QFile f(dst);
         if (f.open(QIODevice::WriteOnly | QIODevice::NewOnly)) {
@@ -4599,13 +4621,12 @@ private:
             return;
         }
         QString was = fi.absoluteFilePath();
-        if (QFile::rename(was, dst)) {
-            refresh(dst);
-            canUndo("Rename " + fi.fileName(), [this, was, dst] {
-                if (fq::there(was)) { tell("Undo", "The old name is taken again."); return; }
-                if (QFile::rename(dst, was)) refresh(was);
-            });
-        }
+        if (!fq::moveTo(was, dst)) { tell("Rename", "It could not be renamed: " + QString::fromLocal8Bit(strerror(errno)) + "."); return; }
+        refresh(dst);
+        canUndo("Rename " + fi.fileName(), [this, was, dst] {
+            if (fq::there(was)) { tell("Undo", "The old name is taken again."); return; }
+            if (fq::moveTo(dst, was)) refresh(was);
+        });
     }
 
     // Several at once: one pattern for all. "#" becomes the number (as many digits as there are #), "{name}" the old
@@ -4627,6 +4648,8 @@ private:
             if (digits) name = name.left(hash) + QString::number(i + 1).rightJustified(digits, '0') + QString(name.mid(hash)).remove('#');
             name.replace("{name}", stem);
             QString to = fi.dir().filePath(name + ext);
+            if (QFile::encodeName(name + ext).size() > fq::NameMax) { *why = "The name would be too long."; return {}; }
+            if (name + ext == "." || name + ext == "..") { *why = "That is not a name a file can have."; return {}; }
             if (targets.contains(to)) { *why = "Two of them would get the name " + name + ext + "."; return {}; }
             if (fq::there(to) && !moving.contains(to)) { *why = name + ext + " is taken here."; return {}; }
             targets.insert(to);
@@ -4635,18 +4658,24 @@ private:
         return plan;
     }
     bool applyRenames(const QList<QPair<QString, QString>>& plan) {
-        // by way of names no one has, so two files can swap names
+        // By way of names no one has, so two files can swap names. When one of them will not go, all go back: none may
+        // be left under the hidden name in between.
         QList<QPair<QString, QString>> parked;
         for (int i = 0; i < plan.size(); ++i) {
             if (plan[i].first == plan[i].second) continue;
-            QString park = uniqueSibling(QFileInfo(plan[i].first).absolutePath(), QString(".zoria-rename-%1-%2").arg(i).arg(QFileInfo(plan[i].first).fileName()));
-            if (!QFile::rename(plan[i].first, park)) { for (const auto& p : parked) QFile::rename(p.first, p.second); return false; }
+            QString park = uniqueSibling(QFileInfo(plan[i].first).absolutePath(), QString(".zoria-rename-%1-%2").arg(getpid()).arg(i));
+            if (!fq::moveTo(plan[i].first, park)) { for (const auto& p : parked) fq::moveTo(p.first, p.second); return false; }
             parked.append({park, plan[i].first});
         }
         int n = 0;
         for (int i = 0; i < plan.size(); ++i) {
             if (plan[i].first == plan[i].second) continue;
-            QFile::rename(parked[n++].first, plan[i].second);
+            if (!fq::moveTo(parked[n].first, plan[i].second)) {
+                for (int k = 0, m = 0; k < i; ++k) if (plan[k].first != plan[k].second) fq::moveTo(plan[k].second, parked[m++].first);
+                for (const auto& p : parked) fq::moveTo(p.first, p.second);
+                return false;
+            }
+            n++;
         }
         return true;
     }
@@ -4675,6 +4704,7 @@ private:
     // what was copied, as links here: each a link to the original, under a name that is free
     void pasteLinks() {
         if (!isPlainFolder(m_currentPath)) return;
+        dropStaleCopy();
         QStringList sources = m_clipPaths, made;
         if (sources.isEmpty() && QApplication::clipboard()->mimeData() && QApplication::clipboard()->mimeData()->hasUrls())
             for (const QUrl& u : QApplication::clipboard()->mimeData()->urls()) if (u.isLocalFile()) sources.append(u.toLocalFile());
@@ -4700,6 +4730,7 @@ private:
         for (const QString& p : paths) urls.append(QUrl::fromLocalFile(p));
         mime->setUrls(urls);
         mime->setText(paths.join('\n'));
+        if (cut) mime->setData("application/x-kde-cutselection", "1");      // so another window, or program, moves it too
         QApplication::clipboard()->setMimeData(mime);
         m_statusLabel->setText(QString("%1 %2 to paste").arg(paths.size()).arg(cut ? "cut" : "copied"));
     }
@@ -5183,7 +5214,18 @@ private:
         enqueue(fq::Kind::Download, {link}, folder);
         m_statusLabel->setText("Downloading in INDEX's queue · no shell for SIPHON");
     }
+    // What was copied here holds only while the clipboard still says so: once another window or program has copied
+    // something, that is what a paste means. An empty clipboard says nothing against it.
+    void dropStaleCopy() const {
+        if (m_clipPaths.isEmpty()) return;
+        const QMimeData* mime = QApplication::clipboard()->mimeData();
+        if (!mime || mime->formats().isEmpty()) return;
+        QStringList there;
+        for (const QUrl& u : mime->urls()) if (u.isLocalFile()) there.append(u.toLocalFile());
+        if (there != m_clipPaths) { m_clipPaths.clear(); m_clipCut = false; }
+    }
     bool somethingCopied() const {
+        dropStaleCopy();
         if (!m_clipPaths.isEmpty()) return true;
         const QMimeData* mime = QApplication::clipboard()->mimeData();
         if (!mime || !mime->hasUrls()) return false;
@@ -5192,18 +5234,19 @@ private:
     }
     void pasteClipboard() {
         if (isTrashUri(m_currentPath)) return;
+        dropStaleCopy();
         QStringList sources = m_clipPaths;
         bool cut = m_clipCut;
         if (sources.isEmpty() && QApplication::clipboard()->mimeData() && QApplication::clipboard()->mimeData()->hasUrls()) {
             for (const QUrl& u : QApplication::clipboard()->mimeData()->urls())
                 if (u.isLocalFile()) sources.append(u.toLocalFile());
-            cut = false;
+            cut = QApplication::clipboard()->mimeData()->data("application/x-kde-cutselection").startsWith('1');
         }
         if (sources.isEmpty()) return;
         if (isVirtualList(m_currentPath)) return;
         if (isRavenUri(m_currentPath)) { ravenSend(m_currentPath, sources); return; }      // pasted on a computer: sent to it
         enqueue(cut ? fq::Kind::Move : fq::Kind::Copy, sources, m_currentPath);
-        if (cut) { m_clipPaths.clear(); m_clipCut = false; }
+        if (cut) { m_clipPaths.clear(); m_clipCut = false; QApplication::clipboard()->clear(); }      // moved: there is nothing left to paste
     }
 
     // a copy beside the original, under a numbered name
@@ -5735,11 +5778,8 @@ public:
         if (isPlainFolder(m_currentPath)) navigateTo(first.absolutePath(), true);   // in the Trash or in Recent: the rows of that view
         QSet<QString> want;
         for (const QString& p : paths) want.insert(QFileInfo(p).absoluteFilePath());
-        m_tree->clearSelection();
-        for (int i = 0; i < m_tree->topLevelItemCount(); ++i) {
-            auto* it = m_tree->topLevelItem(i);
-            it->setSelected(want.contains(it->data(0, RolePath).toString()));
-        }
+        selectRows([&](QTreeWidgetItem* it) { return want.contains(it->data(0, RolePath).toString()); },
+                   [&](QListWidgetItem* it) { return want.contains(it->data(RolePath).toString()); });
     }
     // what the right click shows for the selection: the menu as it is ("actions"), what waits under More ("more"),
     // and with everything the table could offer whether shown or not ("all")
@@ -5773,6 +5813,17 @@ private:
 };
 
 } // namespace
+
+// A label shows what it is given, letter for letter: a file named "<b>x" is that, and not an x in bold.
+class PlainLabels : public QObject {
+public:
+    using QObject::QObject;
+    bool eventFilter(QObject* o, QEvent* e) override {
+        if (e->type() == QEvent::Polish)
+            if (auto* label = qobject_cast<QLabel*>(o); label && label->textFormat() == Qt::AutoText) label->setTextFormat(Qt::PlainText);
+        return QObject::eventFilter(o, e);
+    }
+};
 
 // the queue without a window (tests, scripts): the jobs of a JSON file, one after another, then what became of them.
 // A job that would have to ask skips instead: there is no one to ask.
@@ -5837,6 +5888,7 @@ int main(int argc, char** argv) {
     if (ownTheme) qputenv("QT_QPA_PLATFORMTHEME", "basic");
     QApplication app(argc, argv);
     if (ownTheme) qputenv("QT_QPA_PLATFORMTHEME", platformTheme);
+    app.installEventFilter(new PlainLabels(&app));
     app.setApplicationName(INDEX_APP);
     app.setDesktopFileName(INDEX_APP);
     app.setStyle(QStyleFactory::create("Fusion"));
@@ -6064,6 +6116,8 @@ int main(int argc, char** argv) {
             if (!outsideAfter.isEmpty()) { changeOutside(outsideAfter); win.waitForTest(900); }
             if (closing) win.closeForTest();                      // as when the window is closed: what it remembers is written
             for (const QString& next : thenActions) {              // --then ID: more of them, one after another, in the same window
+                if (next.startsWith("filter:=")) { win.filterForTest(next.mid(8)); continue; }                 // as typed in the filter
+                if (next.startsWith("elsewhere:=")) { win.copiedElsewhereForTest(next.mid(11)); continue; }    // as copied in another program
                 out.insert("ran:" + next, win.runAction(next));
                 win.settle();
             }
